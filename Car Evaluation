@@ -1,0 +1,143 @@
+# NOTICE! This code was made majority to AI
+
+import csv
+import random
+from collections import Counter
+
+COLUMNS = ["buying", "maint", "doors", "persons", "lug_boot", "safety", "class"]
+ATTRIBUTES = COLUMNS[:-1]
+LABELS = ["unacc", "acc", "good", "vgood"]
+
+
+# ---------- Load and split ----------
+def load_data(filename):
+    with open(filename, newline="") as f:
+        return [dict(zip(COLUMNS, line)) for line in csv.reader(f) if line]
+
+
+data = load_data("car.data")
+print("Total rows:", len(data))
+print("First row:", data[0])
+print("Class distribution:", dict(Counter(r["class"] for r in data)))
+
+random.seed(42)
+random.shuffle(data)
+split = int(len(data) * 0.8)
+train, test = data[:split], data[split:]
+truth = [r["class"] for r in test]
+print("Training rows:", len(train), "| Test rows:", len(test))
+
+
+# ---------- System 1: hand-crafted rules ----------
+def hand_crafted_rules(row):
+    if row["safety"] == "low":
+        return "unacc"
+    if row["buying"] == "vhigh" and row["maint"] == "vhigh":
+        return "unacc"
+    if row["lug_boot"] == "small" and row["persons"] == "2":
+        return "unacc"
+    if (row["safety"] == "high" and row["buying"] == "low" and row["maint"] == "low"
+            and row["lug_boot"] == "big" and row["persons"] in ("4", "more")):
+        return "vgood"
+    if (row["safety"] == "high" and row["buying"] in ("low", "med")
+            and row["maint"] in ("low", "med") and row["lug_boot"] in ("med", "big")):
+        return "good"
+    return "acc"
+
+
+hand_predictions = [hand_crafted_rules(r) for r in test]
+
+
+# ---------- System 2: decision tree ----------
+def most_common_class(rows):
+    return Counter(r["class"] for r in rows).most_common(1)[0][0]
+
+
+def group_by(rows, attribute):
+    groups = {}
+    for r in rows:
+        groups.setdefault(r[attribute], []).append(r)
+    return groups
+
+
+def purity_score(rows, attribute):
+    """Sum of the majority-class count in each group (higher is better)."""
+    return sum(max(Counter(r["class"] for r in g).values())
+               for g in group_by(rows, attribute).values())
+
+
+def build_tree(rows, attributes, max_depth, depth=0):
+    majority = most_common_class(rows)
+    if not attributes or depth >= max_depth or len({r["class"] for r in rows}) == 1:
+        return majority
+
+    best = max(attributes, key=lambda a: purity_score(rows, a))
+    remaining = [a for a in attributes if a != best]
+    children = {value: build_tree(group, remaining, max_depth, depth + 1)
+                for value, group in group_by(rows, best).items()}
+    return {"attribute": best, "children": children, "default": majority}
+
+
+def predict_tree(tree, row):
+    while isinstance(tree, dict):
+        tree = tree["children"].get(row[tree["attribute"]], tree["default"])
+    return tree
+
+
+def extract_rules(tree, conditions=()):
+    if not isinstance(tree, dict):
+        return [(list(conditions), tree)]
+    rules = []
+    for value, child in tree["children"].items():
+        rules += extract_rules(child, conditions + (tree["attribute"] + " == " + value,))
+    return rules
+
+
+tree = build_tree(train, ATTRIBUTES, max_depth=6)
+tree_predictions = [predict_tree(tree, r) for r in test]
+
+rules = extract_rules(tree)
+print("\nExtracted tree rules:", len(rules))
+for conditions, label in rules[:5]:
+    print("  IF " + " AND ".join(conditions) + " THEN " + label)
+
+
+# ---------- Evaluation ----------
+def accuracy(truth, predictions):
+    return sum(t == p for t, p in zip(truth, predictions)) / len(truth)
+
+
+def evaluate(truth, predictions):
+    pairs = Counter(zip(truth, predictions))   # (true, predicted) -> count
+    print("Accuracy: %.4f" % accuracy(truth, predictions))
+
+    print("\nPer-class metrics:")
+    for label in LABELS:
+        tp = pairs[(label, label)]
+        fp = sum(pairs[(t, label)] for t in LABELS if t != label)
+        fn = sum(pairs[(label, p)] for p in LABELS if p != label)
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        print("  %-6s precision=%.3f recall=%.3f f1=%.3f" % (label, precision, recall, f1))
+
+    print("\nConfusion matrix (rows=true, cols=predicted):")
+    print("        " + "".join("%8s" % p for p in LABELS))
+    for t in LABELS:
+        print("%8s" % t + "".join("%8d" % pairs[(t, p)] for p in LABELS))
+
+
+print("\n" + "=" * 60 + "\nHAND-CRAFTED RULES\n" + "=" * 60)
+evaluate(truth, hand_predictions)
+
+print("\n" + "=" * 60 + "\nDECISION TREE\n" + "=" * 60)
+evaluate(truth, tree_predictions)
+
+
+# ---------- Depth trade-off ----------
+print("\n" + "=" * 60 + "\nDEPTH TRADE-OFF\n" + "=" * 60)
+print("depth | accuracy | rules")
+for depth in [3, 4, 5, 6, 8, 10]:
+    t = build_tree(train, ATTRIBUTES, max_depth=depth)
+    acc = accuracy(truth, [predict_tree(t, r) for r in test])
+    print("%5d | %8.4f | %d" % (depth, acc, len(extract_rules(t))))
